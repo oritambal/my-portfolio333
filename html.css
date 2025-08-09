@@ -1,0 +1,578 @@
+import React, { useState, useRef, useEffect } from "react";
+import { motion, AnimatePresence } from "framer-motion";
+
+// AI-Web-Design-Studio.jsx
+// UPDATED: Added real AI agent integration hooks + instructions for a local API route / server.
+// -----------------------------------------------------------------
+// IMPORTANT (read): This file is the single-file React studio UI you already had.
+// To make the AI agent actually work you MUST run one of the server options below
+// and provide your OpenAI API key in an environment variable named OPENAI_API_KEY.
+//
+// Two server options (pick one):
+// A) Next.js API route (recommended if you will use Next.js):
+//    Create file: ./pages/api/ai.js
+//    Paste the 'NEXT_API_ROUTE_SNIPPET' (see below in this file comments) into it.
+//    Put your key in .env.local -> OPENAI_API_KEY=sk-...
+//    Run project with Next's dev server (or host it in Vercel).
+//
+// B) Simple Express server (works with any React app):
+//    Create file: server.js at project root and paste 'EXPRESS_SERVER_SNIPPET' below.
+//    Install dependencies: npm i express node-fetch dotenv
+//    Create .env with OPENAI_API_KEY and run: node server.js
+//
+// After you run one of the servers, the UI below will call /api/ai (Next.js) or /api/ai (proxy to express)
+// to generate suggested design JSON or HTML snippets. The UI will parse the response and apply changes.
+// -----------------------------------------------------------------
+
+export default function AIWebDesignStudio() {
+  // Modes: 'ai' (AI-assistant + prompt), 'edit' (manual editor)
+  const [mode, setMode] = useState("ai");
+  const [showWorkspaceTree, setShowWorkspaceTree] = useState(false);
+  const [prompt, setPrompt] = useState("");
+  const [currentDesign, setCurrentDesign] = useState(getDefaultDesign());
+  const [selectedFrameId, setSelectedFrameId] = useState(null);
+  const [chatOpen, setChatOpen] = useState(true);
+  const [chatMessages, setChatMessages] = useState([
+    { id: 1, from: "bot", text: "Hi! Paste a prompt describing the website you want (style + persona)." },
+  ]);
+  const [isPreview, setIsPreview] = useState(false);
+  const [codeViewOpen, setCodeViewOpen] = useState(false);
+  const [generatedCode, setGeneratedCode] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  const promptRef = useRef(null);
+
+  useEffect(() => {
+    if (promptRef.current) promptRef.current.focus();
+  }, []);
+
+  // ------------------ Core flows that include AI calls ------------------
+  async function handlePromptSubmit(e) {
+    e?.preventDefault?.();
+    if (!prompt.trim()) return;
+    const userMsg = { id: Date.now(), from: "user", text: prompt };
+    appendChat(userMsg);
+    setLoading(true);
+
+    try {
+      // call server API which proxies to OpenAI
+      const aiOutput = await callAiApi({ role: "generate_design", prompt });
+
+      // The server is expected to return JSON: either HTML or a design-JSON string.
+      // We attempt to parse it; if parse fails we treat as raw HTML.
+      let parsed;
+      try {
+        parsed = typeof aiOutput === "string" ? JSON.parse(aiOutput) : aiOutput;
+      } catch (err) {
+        parsed = { html: aiOutput };
+      }
+
+      if (parsed?.frames) {
+        setCurrentDesign((prev) => ({ ...prev, ...parsed, history: [...prev.history, `Generated from prompt: ${prompt}`] }));
+        appendChat({ id: Date.now() + 1, from: "bot", text: "Design created (JSON) — switch to edit to tweak components." });
+      } else if (parsed?.html) {
+        // simple HTML fallback
+        const newDesign = convertHtmlToDesign(parsed.html);
+        setCurrentDesign((prev) => ({ ...prev, ...newDesign, history: [...prev.history, `Generated HTML from prompt: ${prompt}`] }));
+        appendChat({ id: Date.now() + 1, from: "bot", text: "Design created (HTML) — switch to edit to tweak components." });
+      } else {
+        // fallback: use fake generator for safety
+        const newDesign = fakeAIDesignFromPrompt(prompt, currentDesign);
+        setCurrentDesign(newDesign);
+        appendChat({ id: Date.now() + 1, from: "bot", text: "Couldn't parse AI output — generated a best-effort design locally." });
+      }
+    } catch (error) {
+      console.error(error);
+      appendChat({ id: Date.now() + 1, from: "bot", text: "AI request failed — check server and API key." });
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function appendChat(msg) {
+    setChatMessages((m) => [...m, msg]);
+  }
+
+  // The chat instruction flow: user writes a change instruction -> agent modifies design
+  async function handleChatInstruction(text) {
+    if (!text.trim()) return;
+    const userMsg = { id: Date.now(), from: "user", text };
+    appendChat(userMsg);
+    setLoading(true);
+
+    try {
+      // include selectedFrameId so agent can target specific frame
+      const aiOutput = await callAiApi({ role: "edit_design", instruction: text, selectedFrameId, design: currentDesign });
+
+      let parsed;
+      try {
+        parsed = typeof aiOutput === "string" ? JSON.parse(aiOutput) : aiOutput;
+      } catch (err) {
+        parsed = { message: aiOutput };
+      }
+
+      // If agent returned modified design, apply it; if it returned instructions, attempt to apply.
+      if (parsed?.design) {
+        setCurrentDesign(parsed.design);
+        appendChat({ id: Date.now() + 1, from: "bot", text: parsed.message || "Applied changes." });
+      } else if (parsed?.change) {
+        // small change object to apply to selected frame
+        const updated = applyChangeToDesign(parsed.change, currentDesign, selectedFrameId);
+        setCurrentDesign(updated);
+        appendChat({ id: Date.now() + 1, from: "bot", text: parsed.message || "Applied change to selected frame." });
+      } else {
+        // fallback: naive local parser
+        const updated = fakeAIApplyChange(text, currentDesign, selectedFrameId);
+        setCurrentDesign(updated.design);
+        appendChat({ id: Date.now() + 1, from: "bot", text: updated.message });
+      }
+    } catch (err) {
+      console.error(err);
+      appendChat({ id: Date.now() + 1, from: "bot", text: "Failed to apply change via AI. See console." });
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  // ------------------ API call helper ------------------
+  // Calls our backend route /api/ai which must be implemented server-side.
+  async function callAiApi(payload) {
+    // payload: { role: 'generate_design'|'edit_design', prompt?, instruction?, design?, selectedFrameId? }
+    const res = await fetch("/api/ai", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error("AI server error");
+    const data = await res.json();
+    return data.output;
+  }
+
+  // ------------------ Editor changes (manual) ------------------
+  function applyEditorChange(changes) {
+    setCurrentDesign((prev) => {
+      const copy = { ...prev, frames: prev.frames.map((f) => (f.id === selectedFrameId ? { ...f, ...changes } : f)) };
+      return copy;
+    });
+  }
+
+  // ------------------ Code export ------------------
+  function generateCode() {
+    const html = renderDesignToHTML(currentDesign);
+    setGeneratedCode(html);
+    setCodeViewOpen(true);
+  }
+
+  function downloadCode() {
+    const blob = new Blob([generatedCode], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "site-preview.html";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  // ------------------ Simple frame selection ------------------
+  function selectFrame(id) {
+    setSelectedFrameId(id);
+  }
+
+  // ------------------ UI ------------------
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-white to-pink-50 flex flex-col">
+      <header className="flex items-center justify-between px-6 py-3 bg-white/60 backdrop-blur-sm shadow-sm">
+        <div className="flex items-center gap-4">
+          <div className="font-bold text-xl">StudioAI — Web Design Tool</div>
+          <div className="text-sm text-gray-600">English (LTR) — Integrated AI Agent</div>
+        </div>
+        <div className="flex items-center gap-3">
+          <button onClick={() => setIsPreview((p) => !p)} className="px-3 py-2 rounded-md font-medium border hover:scale-105 transition">{isPreview ? "Exit Preview" : "Preview"}</button>
+          <button onClick={generateCode} className="px-3 py-2 rounded-md bg-sky-600 text-white font-semibold hover:brightness-105">Code</button>
+          <div className="ml-2">
+            <select value={mode} onChange={(e) => setMode(e.target.value)} className="px-2 py-1 border rounded">
+              <option value="ai">AI Mode</option>
+              <option value="edit">Edit Mode</option>
+            </select>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 flex overflow-hidden">
+        <div className="flex-1 p-6 overflow-auto">
+          {mode === "ai" && (
+            <form onSubmit={handlePromptSubmit} className="mb-4 bg-white/80 p-4 rounded shadow">
+              <label className="block text-sm font-medium mb-2">Describe the site style + persona (e.g. "playful travel app for young Israelis")</label>
+              <div className="flex gap-2">
+                <input ref={promptRef} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Enter your prompt..." className="flex-1 px-3 py-2 border rounded" />
+                <button className="px-4 py-2 bg-indigo-600 text-white rounded">Create</button>
+              </div>
+            </form>
+          )}
+
+          <div className={`relative bg-gradient-to-br from-white to-slate-50 rounded-lg p-6 shadow-lg min-h-[60vh] ${isPreview ? "ring-4 ring-indigo-100" : ""}`}>
+            <div className="flex items-center justify-between mb-4">
+              <div className="text-sm text-gray-600">Canvas — click a frame to select it</div>
+              <div className="text-xs text-gray-500">Mode: {mode.toUpperCase()}</div>
+            </div>
+
+            <div className="relative h-[60vh] bg-[url('/placeholder-grid.svg')] bg-repeat rounded">
+              {currentDesign.frames.map((frame) => (
+                <motion.div key={frame.id} onClick={() => selectFrame(frame.id)} layout initial={{ opacity: 0.7 }} animate={{ opacity: selectedFrameId === frame.id ? 1 : 0.95, scale: selectedFrameId === frame.id ? 1.02 : 1 }} className={`absolute flex items-center justify-center select-none cursor-pointer ${frame.style?.className || ""}`} style={{ left: frame.x, top: frame.y, width: frame.width, height: frame.height, borderRadius: frame.borderRadius }}>
+                  <div className="w-full h-full flex items-center justify-center">
+                    {frame.type === "button" && (
+                      <button className="px-4 py-2 rounded font-semibold" style={{ background: frame.style?.bg, color: frame.style?.color }}>{frame.content}</button>
+                    )}
+                    {frame.type === "hero" && (
+                      <div className="w-full h-full flex flex-col items-start justify-center px-6">
+                        <h2 className="text-2xl font-extrabold" style={{ color: frame.style?.color }}>{frame.content}</h2>
+                        <p className="mt-2 text-sm text-gray-700 max-w-md">{frame.sub}</p>
+                      </div>
+                    )}
+                    {frame.type === "image" && <div className="w-full h-full bg-cover bg-center rounded" style={{ backgroundImage: `url(${frame.style?.bgImage})` }} />}
+                  </div>
+
+                  {selectedFrameId === frame.id && (
+                    <div className="absolute inset-0 pointer-events-none border-2 border-dashed border-indigo-400 rounded" />
+                  )}
+                </motion.div>
+              ))}
+            </div>
+
+            <div className="mt-4 text-xs text-gray-500">Tip: Click frames to edit them. Use the right panel to chat with the AI or open Edit Mode for precise controls.</div>
+          </div>
+        </div>
+
+        <aside className="w-[380px] border-l bg-white/80 backdrop-blur p-4 flex flex-col">
+          <div className="flex items-center justify-between mb-3">
+            <div className="font-medium">{mode === "ai" ? "AI Assistant" : "Editor"}</div>
+            <div className="flex gap-2">
+              <button onClick={() => setChatOpen((c) => !c)} className="px-2 py-1 border rounded text-sm">{chatOpen ? "Hide" : "Show"}</button>
+              <button onClick={() => setShowWorkspaceTree(true)} className="px-2 py-1 border rounded text-sm">Workspace Tree</button>
+            </div>
+          </div>
+
+          <div className={`flex-1 overflow-auto ${chatOpen ? "block" : "hidden"}`}>
+            <div className="space-y-3">
+              {chatMessages.map((m) => (
+                <div key={m.id} className={`p-2 rounded ${m.from === "bot" ? "bg-indigo-50 self-start" : "bg-green-50 self-end"}`}>
+                  <div className="text-sm">{m.text}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-3">
+            {mode === "ai" ? (
+              <AIChatInput onSend={handleChatInstruction} loading={loading} />
+            ) : (
+              <EditorControls selectedFrame={currentDesign.frames.find((f) => f.id === selectedFrameId)} onChange={applyEditorChange} onAddFrame={(kind) => addFrame(kind, setCurrentDesign)} deselect={() => setSelectedFrameId(null)} />
+            )}
+          </div>
+        </aside>
+      </main>
+
+      <AnimatePresence>
+        {showWorkspaceTree && (
+          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 bg-black/30 flex items-center justify-center">
+            <motion.div initial={{ scale: 0.9 }} animate={{ scale: 1 }} exit={{ scale: 0.95 }} className="w-[900px] max-w-full bg-white rounded-lg p-6">
+              <div className="flex items-center justify-between mb-4">
+                <h3 className="text-lg font-semibold">Workspace — Wireframes & UX</h3>
+                <div>
+                  <button onClick={() => setShowWorkspaceTree(false)} className="px-3 py-1 border rounded">Close</button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-4">
+                <div>
+                  <h4 className="font-medium">Wireframes</h4>
+                  <pre className="mt-2 text-xs bg-gray-50 p-3 rounded max-h-[300px] overflow-auto">{JSON.stringify(currentDesign.wireframes, null, 2)}</pre>
+                </div>
+                <div>
+                  <h4 className="font-medium">UX Research Notes</h4>
+                  <div className="mt-2 text-sm text-gray-700">Persona: {currentDesign.persona}</div>
+                  <div className="mt-3 text-sm">
+                    <strong>Goals:</strong>
+                    <ul className="list-disc ml-5">
+                      {currentDesign.uxGoals.map((g, i) => (
+                        <li key={i}>{g}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+                <div>
+                  <h4 className="font-medium">Worklog / History</h4>
+                  <div className="mt-2 text-xs bg-gray-50 p-3 rounded max-h-[300px] overflow-auto">{currentDesign.history.join("
+")}</div>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {codeViewOpen && (
+          <motion.div initial={{ y: "100%" }} animate={{ y: 0 }} exit={{ y: "100%" }} className="fixed bottom-0 left-0 right-0 bg-white border-t shadow-lg p-6">
+            <div className="flex items-center justify-between mb-3">
+              <div className="font-medium">Generated Code (HTML)</div>
+              <div className="flex gap-2">
+                <button onClick={downloadCode} className="px-3 py-1 border rounded">Download</button>
+                <button onClick={() => setCodeViewOpen(false)} className="px-3 py-1 border rounded">Close</button>
+              </div>
+            </div>
+            <pre className="whitespace-pre-wrap max-h-[40vh] overflow-auto text-xs bg-gray-50 p-4 rounded">{generatedCode}</pre>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+// ---------------------- Helper subcomponents + utilities ----------------------
+
+function AIChatInput({ onSend, loading }) {
+  const [text, setText] = useState("");
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSend(text);
+        setText("");
+      }}
+      className="flex gap-2">
+      <input value={text} onChange={(e) => setText(e.target.value)} placeholder={loading ? "Working..." : "Tell the assistant what to change..."} className="flex-1 px-3 py-2 border rounded" />
+      <button disabled={loading} className="px-3 py-2 bg-indigo-600 text-white rounded">Send</button>
+    </form>
+  );
+}
+
+function EditorControls({ selectedFrame, onChange, onAddFrame, deselect }) {
+  const [local, setLocal] = useState(selectedFrame || null);
+
+  useEffect(() => {
+    setLocal(selectedFrame || null);
+  }, [selectedFrame]);
+
+  if (!selectedFrame)
+    return (
+      <div className="text-sm text-gray-600">
+        No frame selected. Select a frame on the canvas or <button onClick={() => onAddFrame("hero")} className="underline">add a frame</button>.
+      </div>
+    );
+
+  return (
+    <div className="space-y-3 text-sm">
+      <div className="flex items-center justify-between">
+        <div className="font-medium">Editing: {selectedFrame.type}</div>
+        <button onClick={deselect} className="text-xs text-gray-500">Deselect</button>
+      </div>
+
+      <label className="block">
+        Text
+        <input value={local?.content || ""} onChange={(e) => setLocal({ ...local, content: e.target.value })} className="w-full px-2 py-1 border rounded mt-1" />
+      </label>
+
+      <label className="block">
+        Background color
+        <input value={local?.style?.bg || ""} onChange={(e) => setLocal({ ...local, style: { ...local.style, bg: e.target.value } })} className="w-full px-2 py-1 border rounded mt-1" />
+      </label>
+
+      <label className="block">
+        Text color
+        <input value={local?.style?.color || ""} onChange={(e) => setLocal({ ...local, style: { ...local.style, color: e.target.value } })} className="w-full px-2 py-1 border rounded mt-1" />
+      </label>
+
+      <div className="flex gap-2">
+        <button onClick={() => { onChange({ content: local.content, style: local.style }); }} className="px-3 py-1 bg-green-600 text-white rounded">Apply</button>
+        <button onClick={() => onChange({})} className="px-3 py-1 border rounded">Reset</button>
+      </div>
+    </div>
+  );
+}
+
+function addFrame(kind, setCurrentDesign) {
+  setCurrentDesign((prev) => {
+    const id = Date.now().toString();
+    const frame = {
+      id,
+      type: kind || "hero",
+      x: 40 + Math.random() * 300,
+      y: 40 + Math.random() * 120,
+      width: 320,
+      height: 140,
+      borderRadius: 12,
+      content: kind === "button" ? "Buy Now" : "New",
+      style: { bg: "#eee", color: "#111" }
+    };
+    return { ...prev, frames: [...prev.frames, frame] };
+  });
+}
+
+function applyChangeToDesign(change, design, selectedFrameId) {
+  const d = { ...design, frames: design.frames.map((f) => ({ ...f })) };
+  if (change.frameId) {
+    const target = d.frames.find((f) => f.id === change.frameId);
+    if (target) Object.assign(target, change.props);
+  } else if (selectedFrameId) {
+    const target = d.frames.find((f) => f.id === selectedFrameId);
+    if (target) Object.assign(target, change.props);
+  }
+  d.history = [...d.history, `Applied change: ${JSON.stringify(change)}`];
+  return d;
+}
+
+// ---------------------- Fake AI helpers (fallbacks) ----------------------
+function fakeAIDesignFromPrompt(prompt, prev) {
+  const persona = prompt.split("persona:").pop()?.trim() || "Young creative";
+  const hero = { id: "hero-1", type: "hero", x: 20, y: 20, width: 760, height: 180, borderRadius: 12, content: `${capitalizeFirstWord(prompt.split(" ").slice(0, 4).join(" "))}`, sub: "A fresh hero subtitle generated from your prompt.", style: { color: "#0f172a" } };
+  const btn = { id: "btn-1", type: "button", x: 40, y: 220, width: 140, height: 44, borderRadius: 8, content: "Buy Now", style: { bg: "linear-gradient(90deg,#7c3aed,#06b6d4)", color: "white" } };
+  const image = { id: "img-1", type: "image", x: 420, y: 220, width: 360, height: 200, borderRadius: 12, style: { bgImage: "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?q=80&w=1080&auto=format&fit=crop&ixlib=rb-4.0.3&s=placeholder" } };
+  const newDesign = { ...prev, persona: persona, frames: [hero, btn, image], wireframes: prev.wireframes.concat([{ id: Date.now(), notes: `Generated from prompt: ${prompt}` }]), history: [...prev.history, `Generated initial design from prompt: "${prompt}"`], uxGoals: ["Fast flow", "Clear CTA", "Mobile-first"] };
+  return newDesign;
+}
+
+function fakeAIApplyChange(instruction, design, selectedFrameId) {
+  const lower = instruction.toLowerCase();
+  const designCopy = { ...design, frames: design.frames.map((f) => ({ ...f })) };
+  let message = "I applied the change.";
+  if (lower.includes("make button bigger") || lower.includes("increase button size")) {
+    const frame = designCopy.frames.find((f) => f.type === "button" || f.id === selectedFrameId);
+    if (frame) { frame.width = Math.min(frame.width + 60, 600); frame.height = Math.min(frame.height + 10, 120); message = "Made the button larger."; } else message = "Couldn't find the button frame to change.";
+  } else if (lower.includes("change color to")) {
+    const color = lower.split("change color to")[1]?.trim()?.split(" ")[0] || "#000";
+    const frame = designCopy.frames.find((f) => f.id === selectedFrameId) || designCopy.frames[0];
+    if (frame) { frame.style = { ...frame.style, bg: color }; message = `Changed selected frame color to ${color}.`; }
+  } else if (lower.includes("make it minimalist") || lower.includes("minimal")) {
+    designCopy.frames.forEach((f) => { if (f.style) f.style.bg = "transparent"; if (f.style) f.style.color = "#111827"; });
+    message = "Converted to a more minimalist look.";
+  } else {
+    const hero = designCopy.frames.find((f) => f.type === "hero");
+    if (hero) { hero.content = instruction.slice(0, 30) || hero.content; message = "Updated hero text based on your instruction."; }
+  }
+  designCopy.history = [...designCopy.history, `AI change: ${instruction}`];
+  return { design: designCopy, message };
+}
+
+function convertHtmlToDesign(html) {
+  // Very naive HTML -> design conversion for preview: creates one hero frame with innerText
+  const text = (html || "").replace(/<[^>]+>/g, " ").trim().slice(0, 120);
+  const hero = { id: "hero-html", type: "hero", x: 20, y: 20, width: 760, height: 180, borderRadius: 12, content: text, sub: "Imported from HTML", style: { color: "#111" } };
+  return { persona: "imported", frames: [hero], wireframes: [], uxGoals: [], history: ["Imported from HTML"] };
+}
+
+function renderDesignToHTML(design) {
+  const framesHTML = design.frames.map((f) => {
+    if (f.type === "hero") {
+      return `<section style=\"padding:40px;border-radius:${f.borderRadius}px;\"><h1 style=\"color:${f.style?.color || "#111"};font-size:28px;\">${escapeHtml(f.content)}</h1><p>${escapeHtml(f.sub || "")}</p></section>`;
+    }
+    if (f.type === "button") {
+      return `<button style=\"width:${f.width}px;height:${f.height}px;border-radius:${f.borderRadius}px;background:${f.style?.bg};color:${f.style?.color || "#fff"};\">${escapeHtml(f.content)}</button>`;
+    }
+    if (f.type === "image") {
+      return `<div style=\"width:${f.width}px;height:${f.height}px;background-image:url('${f.style?.bgImage}');background-size:cover;border-radius:${f.borderRadius}px;\"></div>`;
+    }
+    return "";
+  }).join("
+");
+  const html = `<!doctype html>
+<html>
+  <head>
+    <meta charset=\"utf-8\">
+    <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">
+    <title>Exported Design</title>
+  </head>
+  <body style=\"font-family:Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial; margin:0; padding:24px;\">
+    ${framesHTML}
+  </body>
+</html>`;
+  return html;
+}
+
+function getDefaultDesign() {
+  return { persona: "", frames: [], wireframes: [], uxGoals: [], history: ["Workspace created"] };
+}
+
+function capitalizeFirstWord(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+function escapeHtml(unsafe) { return String(unsafe).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\"/g, "&quot;").replace(/'/g, "&#039;"); }
+
+// -----------------------------------------------------------------
+// SERVER SNIPPETS (copy-paste to server files) — Place these in your project as described
+// -----------------------------------------------------------------
+
+/*
+NEXT_API_ROUTE_SNIPPET (create file: ./pages/api/ai.js in a Next.js project)
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+  try {
+    const payload = req.body; // role, prompt, instruction, design, selectedFrameId
+
+    // Build a clear system message describing expected output formats.
+    const system = `You are a web design assistant. When role is 'generate_design' return JSON with a top-level object: { frames: [...], persona: "", wireframes: [...], uxGoals: [...], history: [...] } OR { html: "<...>" }.
+When role is 'edit_design' return either { design: { ... } } with full design or { change: { frameId?: string, props: {...} }, message: '...' }.
+Always reply with a JSON string or JSON object only.`;
+
+    const messages = [
+      { role: 'system', content: system },
+      { role: 'user', content: JSON.stringify(payload) }
+    ];
+
+    const openaiRes = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: JSON.stringify({ model: 'gpt-4o-mini', messages, temperature: 0.7, max_tokens: 1200 })
+    });
+
+    const data = await openaiRes.json();
+    const output = data.choices?.[0]?.message?.content || JSON.stringify({ error: 'no-output' });
+    // Try to send raw JSON if it's JSON, otherwise send string
+    res.status(200).json({ output });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'server error' });
+  }
+}
+
+USAGE: put OPENAI_API_KEY=sk-... into .env.local and run Next.js dev server.
+*/
+
+/*
+EXPRESS_SERVER_SNIPPET (create file: server.js in a plain React project)
+
+import express from 'express';
+import fetch from 'node-fetch';
+import dotenv from 'dotenv';
+dotenv.config();
+const app = express();
+app.use(express.json());
+
+app.post('/api/ai', async (req, res) => {
+  try {
+    const payload = req.body;
+    const system = `You are a web design assistant. When role is 'generate_design' return JSON with a top-level object: { frames: [...], persona: "", wireframes: [...], uxGoals: [...], history: [...] } OR { html: "<...>" }.
+When role is 'edit_design' return either { design: { ... } } with full design or { change: { frameId?: string, props: {...} }, message: '...' }.
+Always reply with a JSON string or JSON object only.`;
+    const messages = [ { role: 'system', content: system }, { role: 'user', content: JSON.stringify(payload) } ];
+    const openaiRes = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: JSON.stringify({ model: 'gpt-4o-mini', messages, temperature: 0.7, max_tokens: 1200 })
+    });
+    const data = await openaiRes.json();
+    const output = data.choices?.[0]?.message?.content || JSON.stringify({ error: 'no-output' });
+    res.json({ output });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'server error' });
+  }
+});
+
+app.listen(5000, () => console.log('AI proxy listening on http://localhost:5000'));
+
+USAGE: set OPENAI_API_KEY in .env and run `node server.js`. Then run your React dev server normally.
+*/
+
+// -----------------------------------------------------------------
+// End of file (AI-Web-Design-Studio.jsx)
+// -----------------------------------------------------------------
